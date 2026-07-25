@@ -4,6 +4,65 @@
 
 using namespace primeon::math;
 
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Effective Y half-extent of a box with given half-extent rotated by angle.
+static float rotatedBoxHalfExtentY(float angle, float halfExtent) {
+    return halfExtent * (std::abs(std::sin(angle)) + std::abs(std::cos(angle)));
+}
+
+/// 2D sphere vs rotated-box collision test.
+/// Returns true if overlapping. Outputs collision normal (from box toward sphere) and penetration.
+static bool sphereVsRotatedBox(
+    const Vector3& sphereCenter, f32 sphereRadius,
+    const Vector3& boxCenter, f32 boxAngle, f32 boxHalfExtent,
+    Vector3& normal, f32& penetration)
+{
+    float c = std::cos(-boxAngle);
+    float s = std::sin(-boxAngle);
+    float dx = sphereCenter.x - boxCenter.x;
+    float dy = sphereCenter.y - boxCenter.y;
+    float localX = dx * c - dy * s;
+    float localY = dx * s + dy * c;
+
+    float closestX = std::clamp(localX, -boxHalfExtent, boxHalfExtent);
+    float closestY = std::clamp(localY, -boxHalfExtent, boxHalfExtent);
+
+    float diffX = localX - closestX;
+    float diffY = localY - closestY;
+    float distSq = diffX * diffX + diffY * diffY;
+
+    if (distSq >= sphereRadius * sphereRadius) return false;
+
+    float dist = std::sqrt(distSq);
+    float cosA = std::cos(boxAngle);
+    float sinA = std::sin(boxAngle);
+
+    if (dist > kEpsilon) {
+        float nx = diffX / dist;
+        float ny = diffY / dist;
+        normal = {nx * cosA - ny * sinA, nx * sinA + ny * cosA, 0.0f};
+        penetration = sphereRadius - dist;
+    } else {
+        float ex = localX + boxHalfExtent;
+        float fx = boxHalfExtent - localX;
+        float ey = localY + boxHalfExtent;
+        float fy = boxHalfExtent - localY;
+
+        float minDist = ex;
+        float px = -1.0f, py = 0.0f;
+        if (fx < minDist) { minDist = fx; px = 1.0f; py = 0.0f; }
+        if (ey < minDist) { minDist = ey; px = 0.0f; py = -1.0f; }
+        if (fy < minDist) { minDist = fy; px = 0.0f; py = 1.0f; }
+
+        normal = {px * cosA - py * sinA, px * sinA + py * cosA, 0.0f};
+        penetration = sphereRadius + minDist;
+    }
+    return true;
+}
+
+// ── CrashScene ───────────────────────────────────────────────────────────────
+
 void CrashScene::configure(float projMass, float projSpeed, int count, float boxMass) {
     projectileMass_ = projMass;
     projectileSpeed_ = projSpeed;
@@ -20,13 +79,13 @@ void CrashScene::configure(float projMass, float projSpeed, int count, float box
     world_ = PhysicsWorld(cfg);
 
     BodyDescriptor groundDesc = BodyDescriptor::staticBody(Vector3(0.0f, -1.0f, 0.0f));
-    groundDesc.material = PhysicsMaterial(0.6f, 0.3f, 1.0f);
+    groundDesc.material = PhysicsMaterial(0.6f, 0.5f, 1.0f);
     world_.createBody(groundDesc);
 
-    BodyDescriptor projDesc = BodyDescriptor::dynamicBody(Vector3(-18.0f, 2.5f, 0.0f), projMass);
+    BodyDescriptor projDesc = BodyDescriptor::dynamicBody(Vector3(-18.0f, 0.55f, 0.0f), projMass);
     projDesc.collider = ColliderData::sphere(0.6f);
     projDesc.inertia = InertiaTensor::solidBox(projMass, Vector3(0.6f, 0.6f, 0.6f));
-    projDesc.material = PhysicsMaterial(0.4f, 0.5f, 1.0f);
+    projDesc.material = PhysicsMaterial(0.4f, 0.6f, 1.0f);
     projectile_ = world_.createBody(projDesc);
 
     float spacing = 1.4f;
@@ -41,7 +100,7 @@ void CrashScene::configure(float projMass, float projSpeed, int count, float box
         BodyDescriptor desc = BodyDescriptor::dynamicBody(Vector3(x, 0.55f, 0.0f), boxMass);
         desc.inertia = InertiaTensor::solidBox(boxMass, Vector3(0.45f, 0.45f, 0.45f));
         desc.rotation = Quaternion::fromAxisAngle(Vector3(0.0f, 0.0f, 1.0f), angle);
-        desc.material = PhysicsMaterial(0.5f, 0.4f, 1.0f);
+        desc.material = PhysicsMaterial(0.5f, 0.5f, 1.0f);
         boxes_[i] = world_.createBody(desc);
     }
 
@@ -60,8 +119,74 @@ void CrashScene::cleanup() {
 void CrashScene::update(float dt, bool paused, bool stepOnce) {
     if (!paused || stepOnce) {
         world_.step(dt);
-        resolveGroundCollisions(-1.0f, 0.5f, 0.35f);
-        resolveBodyCollisions(0.5f, 0.5f);
+
+        auto& bodies = world_.bodyManager.bodies;
+
+        // ── Bug 1+2 fix: Ground collisions with rotation-aware half-extent ───
+        // Engine never detects Plane-Box pairs (Plane AABB too thin, narrowphase
+        // has no Box handler). Replace base-class resolveGroundCollisions with a
+        // per-body effective Y half-extent that accounts for box rotation.
+        for (u32 i = 0; i < static_cast<u32>(bodies.size()); ++i) {
+            RigidBody& body = bodies[i];
+            if (body.id == kInvalidBody || !body.isDynamic() || !body.enabled) continue;
+            if (body.isSleeping()) continue;
+
+            float angle = getRotationAngle(body.rotation);
+            float halfExtY = rotatedBoxHalfExtentY(angle, 0.5f);
+            float bottom = body.position.y - halfExtY;
+
+            if (bottom < -1.0f) {
+                body.position.y = -1.0f + halfExtY;
+                if (body.linearVelocity.y < 0.0f) {
+                    body.linearVelocity.y = -body.linearVelocity.y * 0.55f;
+                    if (std::abs(body.linearVelocity.y) < 0.05f) {
+                        body.linearVelocity.y = 0.0f;
+                    }
+                }
+                body.linearVelocity.x *= 0.7f;
+                body.angularVelocity *= 0.9f;
+            }
+        }
+
+        // ── Bug 3 fix: Projectile vs rotated boxes ───────────────────────────
+        // Engine sphereAABB sets penetration=0 and picks minimum-penetration-axis
+        // normal when sphere center is inside box AABB, causing solver to skip the
+        // contact (reads as "separating"). Bypass with correct 2D sphere-OBB test.
+        auto& proj = world_.getBody(projectile_);
+        for (int i = 0; i < boxCount_; ++i) {
+            auto& box = world_.getBody(boxes_[i]);
+            float boxAngle = getRotationAngle(box.rotation);
+
+            Vector3 normal;
+            float pen;
+            if (sphereVsRotatedBox(proj.position, proj.collider.sphereRadius,
+                                   box.position, boxAngle, 0.5f, normal, pen)) {
+                float rvn = (proj.linearVelocity.x - box.linearVelocity.x) * normal.x
+                          + (proj.linearVelocity.y - box.linearVelocity.y) * normal.y;
+
+                if (rvn < 0.0f) {
+                    float invMassSum = proj.massProperties.inverseMass
+                                     + box.massProperties.inverseMass;
+                    if (invMassSum > kEpsilon) {
+                        float e = proj.material.combinedRestitution(box.material);
+                        float j = -(1.0f + e) * rvn / invMassSum;
+
+                        proj.linearVelocity.x -= j * normal.x * proj.massProperties.inverseMass;
+                        proj.linearVelocity.y -= j * normal.y * proj.massProperties.inverseMass;
+                        box.linearVelocity.x += j * normal.x * box.massProperties.inverseMass;
+                        box.linearVelocity.y += j * normal.y * box.massProperties.inverseMass;
+
+                        float corr = pen * 0.6f / invMassSum;
+                        proj.position.x -= normal.x * corr * proj.massProperties.inverseMass;
+                        proj.position.y -= normal.y * corr * proj.massProperties.inverseMass;
+                        box.position.x += normal.x * corr * box.massProperties.inverseMass;
+                        box.position.y += normal.y * corr * box.massProperties.inverseMass;
+                    }
+                }
+            }
+        }
+
+        resolveBodyCollisions(0.5f, 0.4f);
     }
 }
 
@@ -117,9 +242,5 @@ void CrashScene::render(DebugRenderer& renderer, const Camera& /*camera*/) {
     }
 }
 
-void CrashScene::handleInput(const Input& input) {
-    if (input.isKeyPressed(SDL_SCANCODE_R)) {
-        cleanup();
-        init();
-    }
+void CrashScene::handleInput(const Input& /*input*/) {
 }
