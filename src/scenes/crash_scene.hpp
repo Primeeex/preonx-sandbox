@@ -20,7 +20,7 @@ private:
     primeon::math::BodyID projectile_ = primeon::math::kInvalidBody;
     primeon::math::BodyID boxes_[kMaxBoxes] = {};
     int boxCount_ = 0;
-    float projectileMass_ = 20.0f;
+    float projectileMass_ = 8.0f;
     float projectileSpeed_ = 25.0f;
-    float boxMass_ = 1.0f;
+    float boxMass_ = 2.0f;
 };

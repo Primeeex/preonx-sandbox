@@ -1,6 +1,7 @@
 #include "scenes/crash_scene.hpp"
 #include <cmath>
 #include <algorithm>
+#include <cstring>
 
 using namespace primeon::math;
 
@@ -79,17 +80,17 @@ void CrashScene::configure(float projMass, float projSpeed, int count, float box
     world_ = PhysicsWorld(cfg);
 
     BodyDescriptor groundDesc = BodyDescriptor::staticBody(Vector3(0.0f, -1.0f, 0.0f));
-    groundDesc.material = PhysicsMaterial(0.6f, 0.5f, 1.0f);
+    groundDesc.material = PhysicsMaterial(0.6f, 0.1f, 1.0f);
     world_.createBody(groundDesc);
 
     BodyDescriptor projDesc = BodyDescriptor::dynamicBody(Vector3(-18.0f, 0.55f, 0.0f), projMass);
     projDesc.collider = ColliderData::sphere(0.6f);
     projDesc.inertia = InertiaTensor::solidBox(projMass, Vector3(0.6f, 0.6f, 0.6f));
-    projDesc.material = PhysicsMaterial(0.4f, 0.6f, 1.0f);
+    projDesc.material = PhysicsMaterial(0.3f, 0.4f, 1.0f);
     projectile_ = world_.createBody(projDesc);
 
-    float spacing = 1.4f;
-    float startX = 2.0f;
+    float spacing = 2.5f;
+    float startX = 3.0f;
     float angles[] = {0.0f, 15.0f, 30.0f, -20.0f, 45.0f, -10.0f, 35.0f, -30.0f,
                       25.0f, -15.0f, 40.0f, -25.0f, 10.0f, -35.0f, 20.0f, -40.0f};
 
@@ -100,7 +101,7 @@ void CrashScene::configure(float projMass, float projSpeed, int count, float box
         BodyDescriptor desc = BodyDescriptor::dynamicBody(Vector3(x, 0.55f, 0.0f), boxMass);
         desc.inertia = InertiaTensor::solidBox(boxMass, Vector3(0.45f, 0.45f, 0.45f));
         desc.rotation = Quaternion::fromAxisAngle(Vector3(0.0f, 0.0f, 1.0f), angle);
-        desc.material = PhysicsMaterial(0.5f, 0.5f, 1.0f);
+        desc.material = PhysicsMaterial(0.5f, 0.4f, 1.0f);
         boxes_[i] = world_.createBody(desc);
     }
 
@@ -109,7 +110,7 @@ void CrashScene::configure(float projMass, float projSpeed, int count, float box
 }
 
 void CrashScene::init() {
-    configure(20.0f, 30.0f, 8, 1.0f);
+    configure(8.0f, 25.0f, 8, 2.0f);
 }
 
 void CrashScene::cleanup() {
@@ -123,9 +124,6 @@ void CrashScene::update(float dt, bool paused, bool stepOnce) {
         auto& bodies = world_.bodyManager.bodies;
 
         // ── Bug 1+2 fix: Ground collisions with rotation-aware half-extent ───
-        // Engine never detects Plane-Box pairs (Plane AABB too thin, narrowphase
-        // has no Box handler). Replace base-class resolveGroundCollisions with a
-        // per-body effective Y half-extent that accounts for box rotation.
         for (u32 i = 0; i < static_cast<u32>(bodies.size()); ++i) {
             RigidBody& body = bodies[i];
             if (body.id == kInvalidBody || !body.isDynamic() || !body.enabled) continue;
@@ -138,20 +136,17 @@ void CrashScene::update(float dt, bool paused, bool stepOnce) {
             if (bottom < -1.0f) {
                 body.position.y = -1.0f + halfExtY;
                 if (body.linearVelocity.y < 0.0f) {
-                    body.linearVelocity.y = -body.linearVelocity.y * 0.55f;
+                    body.linearVelocity.y = -body.linearVelocity.y * 0.2f;
                     if (std::abs(body.linearVelocity.y) < 0.05f) {
                         body.linearVelocity.y = 0.0f;
                     }
                 }
-                body.linearVelocity.x *= 0.7f;
-                body.angularVelocity *= 0.9f;
+                body.linearVelocity.x *= 0.5f;
+                body.angularVelocity *= 0.8f;
             }
         }
 
         // ── Bug 3 fix: Projectile vs rotated boxes ───────────────────────────
-        // Engine sphereAABB sets penetration=0 and picks minimum-penetration-axis
-        // normal when sphere center is inside box AABB, causing solver to skip the
-        // contact (reads as "separating"). Bypass with correct 2D sphere-OBB test.
         auto& proj = world_.getBody(projectile_);
         for (int i = 0; i < boxCount_; ++i) {
             auto& box = world_.getBody(boxes_[i]);
@@ -176,7 +171,7 @@ void CrashScene::update(float dt, bool paused, bool stepOnce) {
                         box.linearVelocity.x += j * normal.x * box.massProperties.inverseMass;
                         box.linearVelocity.y += j * normal.y * box.massProperties.inverseMass;
 
-                        float corr = pen * 0.6f / invMassSum;
+                        float corr = pen * 0.3f / invMassSum;
                         proj.position.x -= normal.x * corr * proj.massProperties.inverseMass;
                         proj.position.y -= normal.y * corr * proj.massProperties.inverseMass;
                         box.position.x += normal.x * corr * box.massProperties.inverseMass;
@@ -186,7 +181,16 @@ void CrashScene::update(float dt, bool paused, bool stepOnce) {
             }
         }
 
-        resolveBodyCollisions(0.5f, 0.4f);
+        // ── Per-frame damping ─────────────────────────────────────────────────
+        for (u32 i = 0; i < static_cast<u32>(bodies.size()); ++i) {
+            RigidBody& body = bodies[i];
+            if (body.id == kInvalidBody || !body.isDynamic() || !body.enabled) continue;
+            if (body.isSleeping()) continue;
+
+            body.linearVelocity.x *= 0.998f;
+            body.linearVelocity.y *= 0.998f;
+            body.angularVelocity *= 0.995f;
+        }
     }
 }
 
